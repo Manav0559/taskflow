@@ -55,9 +55,11 @@ type Store interface {
 	// caller should follow up with MarkDead.
 	FailRun(ctx context.Context, runID string, errMsg string, requeue bool, backoff time.Duration) error
 	MarkDead(ctx context.Context, runID string, reason string) error
-	// ReclaimExpiredLeases resets any leased/running run whose lease has expired back
-	// to pending (crash recovery for workers that died mid-execution). Returns the count reclaimed.
-	ReclaimExpiredLeases(ctx context.Context) (int, error)
+	// ReclaimExpiredLeases handles every leased/running run whose lease has expired
+	// (crash recovery for workers that died or hung mid-execution): if attempts remain
+	// it goes back to pending; if the expired lease was its last allowed attempt it is
+	// marked dead and dead-lettered. Returns how many runs went each way.
+	ReclaimExpiredLeases(ctx context.Context) (requeued int, deadLettered int, err error)
 
 	GetRun(ctx context.Context, id string) (*model.JobRun, error)
 	ListJobRuns(ctx context.Context, jobID string, limit int) ([]*model.JobRun, error)

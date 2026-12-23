@@ -138,7 +138,7 @@ func (s *fakeStore) FailRun(ctx context.Context, runID string, errMsg string, re
 
 func (s *fakeStore) MarkDead(ctx context.Context, runID string, reason string) error { return nil }
 
-func (s *fakeStore) ReclaimExpiredLeases(ctx context.Context) (int, error) { return 0, nil }
+func (s *fakeStore) ReclaimExpiredLeases(ctx context.Context) (int, int, error) { return 0, 0, nil }
 
 func (s *fakeStore) GetRun(ctx context.Context, id string) (*model.JobRun, error) {
 	s.mu.Lock()

@@ -471,26 +471,38 @@ func (s *PostgresStore) MarkDead(ctx context.Context, runID string, reason strin
 	return tx.Commit(ctx)
 }
 
-func (s *PostgresStore) ReclaimExpiredLeases(ctx context.Context) (int, error) {
-	rows, err := s.pool.Query(ctx, `
-		UPDATE job_runs
-		SET status = 'pending', leased_by = NULL, leased_at = NULL, lease_expires_at = NULL
-		WHERE status IN ('leased', 'running') AND lease_expires_at < now()
-		RETURNING id
-	`)
-	if err != nil {
-		return 0, err
-	}
-	defer rows.Close()
-
-	count := 0
-	for rows.Next() {
-		count++
-	}
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
-	return count, nil
+func (s *PostgresStore) ReclaimExpiredLeases(ctx context.Context) (requeued int, deadLettered int, err error) {
+	// One statement, so a run is either requeued or dead-lettered, never both, and
+	// two janitors racing on the same expired run can't both act on it (SKIP LOCKED).
+	// A run whose expired lease was its last allowed attempt is dead-lettered here:
+	// a job that crashes or hangs its worker every time never returns a handler
+	// error, so this is the only place max_attempts can be enforced for it.
+	err = s.pool.QueryRow(ctx, `
+		WITH expired AS (
+			SELECT r.id, r.attempt >= j.max_attempts AS exhausted
+			FROM job_runs r JOIN jobs j ON j.id = r.job_id
+			WHERE r.status IN ('leased', 'running') AND r.lease_expires_at < now()
+			FOR UPDATE OF r SKIP LOCKED
+		), updated AS (
+			UPDATE job_runs r
+			SET status           = CASE WHEN e.exhausted THEN 'dead' ELSE 'pending' END,
+			    finished_at      = CASE WHEN e.exhausted THEN now() ELSE r.finished_at END,
+			    error            = CASE WHEN e.exhausted THEN 'lease expired on final attempt (worker crashed or hung)' ELSE r.error END,
+			    leased_by        = CASE WHEN e.exhausted THEN r.leased_by ELSE NULL END,
+			    leased_at        = CASE WHEN e.exhausted THEN r.leased_at ELSE NULL END,
+			    lease_expires_at = CASE WHEN e.exhausted THEN r.lease_expires_at ELSE NULL END
+			FROM expired e
+			WHERE r.id = e.id
+			RETURNING r.id, e.exhausted, r.attempt, r.leased_by, r.error
+		), dl AS (
+			INSERT INTO dead_letters (job_run_id, reason, payload)
+			SELECT id, 'lease expired after max attempts',
+			       jsonb_build_object('error', error, 'attempt', attempt, 'leased_by', leased_by)
+			FROM updated WHERE exhausted
+		)
+		SELECT count(*) FILTER (WHERE NOT exhausted), count(*) FILTER (WHERE exhausted) FROM updated
+	`).Scan(&requeued, &deadLettered)
+	return requeued, deadLettered, err
 }
 
 func (s *PostgresStore) GetRun(ctx context.Context, id string) (*model.JobRun, error) {

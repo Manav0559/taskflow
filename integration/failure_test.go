@@ -375,3 +375,76 @@ func TestSchedulerLeaderFailover(t *testing.T) {
 	t.Logf("leader %s killed; %s acquired the lock %s later (poll=%s) and promoted a new job %s after the kill",
 		leader, standby, takeover.Round(time.Millisecond), poll, time.Since(killedAt).Round(time.Millisecond))
 }
+
+// TestCrashLoopingRunIsDeadLettered covers a poison job that kills (or hangs) its
+// worker every time. No handler error is ever returned, so the only place that can
+// enforce max_attempts is lease reclaim: once the lease of the final allowed attempt
+// expires, the run must be dead-lettered instead of being handed to yet another
+// worker forever.
+func TestCrashLoopingRunIsDeadLettered(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	dbURL, st := freshDatabase(t, ctx)
+
+	var hits atomic.Int32
+	started := make(chan struct{}, 10)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		started <- struct{}{}
+		select { // every attempt hangs until its worker is killed
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	job, err := st.CreateJob(ctx, model.NewJobInput{
+		Name:           "http_call",
+		Payload:        map[string]any{"url": srv.URL},
+		MaxAttempts:    2,
+		TimeoutSeconds: 60,
+	})
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	promoter := &scheduler.Promoter{Store: st, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	if n, err := promoter.PromoteOnce(ctx); err != nil || n != 1 {
+		t.Fatalf("PromoteOnce = %d, %v; want 1, nil", n, err)
+	}
+
+	// Attempts 1 and 2 each crash their worker mid-execution.
+	for i, id := range []string{"crash-1", "crash-2"} {
+		w := startProc(t, id, workerBin, workerEnv(dbURL, id)...)
+		select {
+		case <-started:
+		case <-time.After(fiLease + fiReclaimBound + 10*time.Second):
+			t.Fatalf("%s never started executing the run", id)
+		}
+		if r := latestRun(t, ctx, st, job.ID); r.Attempt != int16(i+1) || *r.LeasedBy != id {
+			t.Fatalf("%s: run attempt=%d leased_by=%v, want %d/%s", id, r.Attempt, r.LeasedBy, i+1, id)
+		}
+		w.kill()
+	}
+
+	// A healthy worker comes up. It must not execute attempt 3; its janitor must
+	// dead-letter the run once the final lease expires.
+	startProc(t, "healthy", workerBin, workerEnv(dbURL, "healthy")...)
+	var final *model.JobRun
+	eventually(t, fiLease+fiReclaimBound+5*time.Second, "crash-looping run to be dead-lettered", func() bool {
+		final = latestRun(t, ctx, st, job.ID)
+		return isTerminal(final.Status)
+	})
+	time.Sleep(fiReclaimBound) // give a wrongly re-leased attempt time to show up
+
+	if final.Status != model.RunStatusDead || final.Attempt != 2 {
+		t.Fatalf("final: status=%s attempt=%d, want dead/2", final.Status, final.Attempt)
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("handler started %d times, want 2 (= max_attempts)", got)
+	}
+	if dl := deadLetterReasons(t, ctx, st, job.ID); len(dl) != 1 || dl[0] != "lease expired after max attempts" {
+		t.Fatalf("dead letters = %v, want exactly [\"lease expired after max attempts\"]", dl)
+	}
+}

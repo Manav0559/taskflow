@@ -43,14 +43,17 @@ func (p *Pool) janitorLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			n, err := p.Store.ReclaimExpiredLeases(ctx)
+			requeued, dead, err := p.Store.ReclaimExpiredLeases(ctx)
 			if err != nil {
 				p.Logger.Error("reclaim expired leases failed", "error", err)
 				continue
 			}
-			if n > 0 {
-				metrics.LeasesReclaimed.Add(float64(n))
-				p.Logger.Warn("reclaimed expired leases", "count", n)
+			if requeued+dead > 0 {
+				metrics.LeasesReclaimed.Add(float64(requeued + dead))
+				p.Logger.Warn("reclaimed expired leases", "requeued", requeued, "dead_lettered", dead)
+			}
+			if dead > 0 {
+				metrics.RunsCompleted.WithLabelValues("dead").Add(float64(dead))
 			}
 		}
 	}

@@ -234,8 +234,8 @@ func (f *fakeStore) MarkDead(ctx context.Context, runID string, reason string) e
 	return nil
 }
 
-func (f *fakeStore) ReclaimExpiredLeases(ctx context.Context) (int, error) {
-	return 0, nil
+func (f *fakeStore) ReclaimExpiredLeases(ctx context.Context) (int, int, error) {
+	return 0, 0, nil
 }
 
 func (f *fakeStore) GetRun(ctx context.Context, id string) (*model.JobRun, error) {
