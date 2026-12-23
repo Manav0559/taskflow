@@ -6,6 +6,21 @@ on:
 
 jobs:
   test:
+    # Unit tests only: no DATABASE_URL, so the integration package skips itself.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.5"
+      - run: go build ./...
+      - run: go vet ./...
+      - run: go test ./... -race
+
+  integration:
+    # End-to-end and failure-injection tests against a real Postgres: they build the
+    # worker/scheduler binaries, SIGKILL them mid-lease / as leader, and assert
+    # recovery (integration/failure_test.go, docs/FAILURE_MODES.md).
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -28,9 +43,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26.5"
-      - run: go build ./...
-      - run: go vet ./...
-      - run: go test ./... -race
+      - run: go test ./integration/... -race -count=1 -v
 
   lint:
     runs-on: ubuntu-latest

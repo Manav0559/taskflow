@@ -48,33 +48,11 @@ There is no login endpoint — `api` is a single shared-admin-secret service (se
 `internal/api/auth.go`). Any HS256 JWT signed with the `JWT_SECRET` the API was started
 with (the docker-compose default is `dev-secret-change-me`) is accepted as
 `Authorization: Bearer <token>`; the token's subject/claims aren't checked against
-anything beyond signature and expiry. For local dev, mint one with the `api.MintToken`
-helper via a throwaway script inside the module (it needs to live under
-`github.com/manavsingla/taskflow` to import the `internal/api` package):
-
-```go
-// scripts/mint-token/main.go — delete after use, or keep it as a dev-only tool
-package main
-
-import (
-	"fmt"
-	"time"
-
-	"github.com/manavsingla/taskflow/internal/api"
-)
-
-func main() {
-	tok, err := api.MintToken("dev-secret-change-me", "local-dev", 24*time.Hour)
-	if err != nil {
-		panic(err)
-	}
-	fmt.Println(tok)
-}
-```
+anything beyond signature and expiry. For local dev, mint one with the bundled dev
+tool (a thin wrapper around `api.MintToken`):
 
 ```bash
-go run ./scripts/mint-token
-export TOKEN="<paste the printed token>"
+export TOKEN=$(go run ./scripts/mint-token)   # -secret defaults to $JWT_SECRET, else the compose default
 ```
 
 ### Submit a job, check its status, list its runs
@@ -101,6 +79,75 @@ exercising the timeout/retry path), and `http_call` (makes an HTTP request descr
 `payload.url`/`payload.method`).
 
 Full endpoint reference: [docs/API.md](docs/API.md).
+
+## Performance (measured, not claimed)
+
+`POST /v1/jobs` (authenticated, validated, one insert transaction) measured with the
+repo's own k6 script, three back-to-back runs on 2026-12-24:
+
+| Run | Requests | Throughput (avg over 75 s) | p50 | p95 | p99 | max | Errors |
+|---|---|---|---|---|---|---|---|
+| 1 | 200,185 | 2,669 req/s | 4.91 ms | 8.33 ms | 23.03 ms | 330.8 ms | 0 |
+| 2 | 208,299 | 2,777 req/s | 4.47 ms | 8.57 ms | 27.88 ms | 309.5 ms | 0 |
+| 3 | 190,971 | 2,546 req/s | 4.86 ms | 10.15 ms | 24.36 ms | 207.7 ms | 0 |
+| **Range** | | **2.5k–2.8k req/s** | **4.5–4.9 ms** | **8.3–10.2 ms** | **23–28 ms** | | **0 %** |
+
+**Exact command:** `RUNS=3 ./loadtest/run_bench.sh`. It starts a throwaway
+`postgres:16-alpine` container (stock config, no volume), builds and runs the `api`
+binary natively with `RATE_LIMIT_RPS=1000000 RATE_LIMIT_BURST=1000000` (the limiter
+is raised so it doesn't cap the measurement; its enforcement is measured separately
+in [VERIFICATION.md](docs/VERIFICATION.md#rate-limiter-enforcement-under-real-concurrent-load)),
+and runs `k6 run --summary-trend-stats="avg,min,med,p(90),p(95),p(99),max" loadtest/api_smoke.js`.
+The script ramps 0→20 VUs over 30 s, holds 20 VUs for 30 s, and ramps down over 15 s,
+with no think time. Raw k6 summaries: `loadtest/results/run{1,2,3}.txt`.
+
+**Hardware and settings:** MacBook Air M2 (`Mac14,2`, 8 cores, 8 GB RAM), macOS 26.1,
+Go 1.26.5, k6 v2.1.0, Postgres in OrbStack (Docker engine 29.4, ~4 GB VM). k6, the API and Postgres all ran
+on the same laptop. No Redis, no read replica, tracing off, one API process with
+pgxpool defaults. Measured at commit `c6a090a`; the API write path is unchanged
+since then.
+
+**How to read these numbers:**
+- They are limited by the laptop. The load generator, API and database share 8
+  cores, Postgres runs inside OrbStack's Linux VM, and another process was using
+  about one core the whole time (load average ≈ 6). Run 3 was ~8 % slower than
+  run 2 for no reason in the code. Treat this as "a few thousand writes per second
+  on one node, single-digit-ms median", not as a capacity figure.
+- The p99 (23–28 ms) is about 3× the p95. Not profiled; the likely causes are CPU
+  contention between the three co-located processes and the per-request commit
+  (WAL flush). The ~200–330 ms max values are isolated outliers among ~200k requests
+  per run, also not profiled.
+- Throughput is averaged over the whole 75 s, ramps included, so the steady
+  20-VU rate is higher than the number shown.
+- The API logs one line per request, which here produced ~95 MB of log for the
+  three runs. That cost is included in the numbers.
+- This measures **job submission latency only**. It does not measure
+  submit-to-completion latency, which is dominated by polling: the promoter ticks
+  every `POLL_INTERVAL` (default 1 s) and idle workers poll every `POLL_INTERVAL`,
+  so expect roughly 0–2 s from submit to execution start with the defaults.
+- An earlier run recorded in VERIFICATION.md (1,739 req/s, p95 16.9 ms) used the
+  docker-compose stack, where the API runs in a container with Redis/replica/tracing
+  enabled. It is a different setup, so the two numbers are not directly comparable.
+
+## Failure behaviour (tested)
+
+`integration/failure_test.go` builds the real `worker` and `scheduler` binaries,
+runs them as subprocesses against a fresh Postgres database per test, and kills them
+with SIGKILL partway through. It runs in CI (the `integration` job) and locally with
+`DATABASE_URL=... go test ./integration/ -race -v`:
+
+| Scenario | What the test proves | Measured (lease 3 s, poll 100–200 ms) |
+|---|---|---|
+| Worker SIGKILLed mid-execution | Run is reclaimed after lease expiry, re-leased by another worker, completes once; side effect ran twice (**at-least-once**) | re-leased 82 ms after lease expiry; succeeded 3.1 s after the kill |
+| Job longer than its lease | Lease is renewed every lease/3; never reclaimed, runs exactly once | handler 3.5× lease, 1 execution |
+| Poison job that crashes every worker | Dead-lettered when the final attempt's lease expires, not retried forever | 2 attempts, then `dead` |
+| Stale worker writes after losing its lease | Every write is rejected (`ErrLeaseLost`) by the (worker, attempt) fencing token | 7 stale write types rejected |
+| Handler errors | Requeued with 2^attempt s backoff on the same run row; dead-lettered on the last attempt | ≥ 2 s gap observed |
+| Scheduler leader SIGKILLed | Standby acquires the advisory lock and resumes promoting | takeover 204 ms (poll 200 ms) |
+| Two schedulers promoting at once (split brain) | Database allows only one active run per job | 8 concurrent promoters → 1 run per job |
+
+What is and isn't guaranteed, including DB restarts, network partitions and clock
+skew: [docs/FAILURE_MODES.md](docs/FAILURE_MODES.md).
 
 ## What this project demonstrates
 

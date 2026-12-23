@@ -20,6 +20,9 @@ type fakeStore struct {
 	completeRunCalls []completeRunCall
 	failRunCalls     []failRunCall
 	markDeadCalls    []markDeadCall
+	extendLeaseCalls int
+	// extendLeaseErr, if set, is returned by every ExtendLease call.
+	extendLeaseErr error
 }
 
 type completeRunCall struct {
@@ -80,40 +83,43 @@ func (f *fakeStore) LeaseNextRun(ctx context.Context, workerID string, leaseDura
 	return nil, nil, nil
 }
 
-func (f *fakeStore) ExtendLease(ctx context.Context, runID string, workerID string, extend time.Duration) error {
-	return nil
-}
-
-func (f *fakeStore) MarkRunning(ctx context.Context, runID string) error {
+func (f *fakeStore) ExtendLease(ctx context.Context, lease store.Lease, extend time.Duration) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.markRunningCalls = append(f.markRunningCalls, runID)
-	return nil
+	f.extendLeaseCalls++
+	return f.extendLeaseErr
 }
 
-func (f *fakeStore) CompleteRun(ctx context.Context, runID string, result map[string]any) error {
+func (f *fakeStore) MarkRunning(ctx context.Context, lease store.Lease) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.completeRunCalls = append(f.completeRunCalls, completeRunCall{runID: runID, result: result})
+	f.markRunningCalls = append(f.markRunningCalls, lease.RunID)
 	return nil
 }
 
-func (f *fakeStore) FailRun(ctx context.Context, runID string, errMsg string, requeue bool, backoff time.Duration) error {
+func (f *fakeStore) CompleteRun(ctx context.Context, lease store.Lease, result map[string]any) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.failRunCalls = append(f.failRunCalls, failRunCall{runID: runID, errMsg: errMsg, requeue: requeue, backoff: backoff})
+	f.completeRunCalls = append(f.completeRunCalls, completeRunCall{runID: lease.RunID, result: result})
 	return nil
 }
 
-func (f *fakeStore) MarkDead(ctx context.Context, runID string, reason string) error {
+func (f *fakeStore) FailRun(ctx context.Context, lease store.Lease, errMsg string, requeue bool, backoff time.Duration) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.markDeadCalls = append(f.markDeadCalls, markDeadCall{runID: runID, reason: reason})
+	f.failRunCalls = append(f.failRunCalls, failRunCall{runID: lease.RunID, errMsg: errMsg, requeue: requeue, backoff: backoff})
 	return nil
 }
 
-func (f *fakeStore) ReclaimExpiredLeases(ctx context.Context) (int, error) {
-	return 0, nil
+func (f *fakeStore) MarkDead(ctx context.Context, lease store.Lease, reason string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.markDeadCalls = append(f.markDeadCalls, markDeadCall{runID: lease.RunID, reason: reason})
+	return nil
+}
+
+func (f *fakeStore) ReclaimExpiredLeases(ctx context.Context) (int, int, error) {
+	return 0, 0, nil
 }
 
 func (f *fakeStore) GetRun(ctx context.Context, id string) (*model.JobRun, error) {

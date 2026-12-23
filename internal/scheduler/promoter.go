@@ -103,6 +103,12 @@ func (p *Promoter) PromoteOnce(ctx context.Context) (int, error) {
 		}
 
 		if _, err := p.Store.CreateRun(ctx, job.ID, job.Priority, now); err != nil {
+			if errors.Is(err, store.ErrActiveRunExists) {
+				// Another promoter (a split brain during leader failover) got there
+				// first; the database refused the duplicate. Nothing to do.
+				p.Logger.Warn("job already has an active run; skipped duplicate promotion", "job_id", job.ID)
+				continue
+			}
 			p.Logger.Error("create run failed", "job_id", job.ID, "error", err)
 			continue
 		}

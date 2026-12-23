@@ -31,8 +31,9 @@ stateDiagram-v2
     running --> pending: FailRun requeue=true (attempt < max_attempts, backoff applied)
     running --> failed: FailRun requeue=false (attempts exhausted, or no handler registered)
     failed --> dead: MarkDead (writes dead_letters row)
-    leased --> pending: ReclaimExpiredLeases (lease expired before MarkRunning)
-    running --> pending: ReclaimExpiredLeases (lease expired mid-execution, worker crash)
+    leased --> pending: ReclaimExpiredLeases (lease expired before MarkRunning, attempts left)
+    running --> pending: ReclaimExpiredLeases (lease expired mid-execution, attempts left)
+    running --> dead: ReclaimExpiredLeases (lease expired on the final attempt; writes dead_letters row)
     succeeded --> [*]
     dead --> [*]
 ```
@@ -57,7 +58,11 @@ Walking it end to end:
    `lease_expires_at`, and increments `attempt`. `SKIP LOCKED` means concurrent workers
    never block on or double-claim the same row — each takes the next unlocked candidate.
 4. **Execute** — the worker marks the run `running`, looks up a handler by `job.Name`,
-   and runs it under a `context.WithTimeout(job.TimeoutSeconds)`. A handler that ignores
+   and runs it under a `context.WithTimeout(job.TimeoutSeconds)`, extending its lease
+   every `LEASE_DURATION/3` while the handler runs (if the lease turns out to be lost,
+   the handler's context is cancelled and its outcome discarded). Every write the
+   worker makes to the run is fenced by its lease, `(leased_by, attempt)`, and fails
+   with `ErrLeaseLost` if the run has since been reclaimed. A handler that ignores
    context cancellation and returns success anyway is still treated as failed if the
    context expired.
 5. **Finish** — success calls `CompleteRun` (`succeeded`, stores the handler's result).
@@ -69,9 +74,10 @@ Walking it end to end:
    which inserts a `dead_letters` row and sets the run to `dead` inside one transaction.
 6. **Crash recovery** — a `janitorLoop` on every worker calls `ReclaimExpiredLeases`
    every `5 * PollInterval`, resetting any `leased`/`running` row whose
-   `lease_expires_at` has passed back to `pending` — this is what recovers work from a
+   `lease_expires_at` has passed back to `pending` (or, if that was its last allowed
+   attempt, to `dead` with a `dead_letters` row) — this is what recovers work from a
    worker that died (or was killed) mid-execution, without requiring the dead worker to
-   do anything.
+   do anything. See [FAILURE_MODES.md](FAILURE_MODES.md) for the tested bounds.
 
 ## Why Postgres as the queue, not Kafka/SQS
 
@@ -174,11 +180,16 @@ concurrent creates with the same key) is caught by a unique constraint on
 `jobs.idempotency_key` and surfaced as `409 idempotency key already used`
 (`store.ErrIdempotencyConflict`).
 
-On the execution side, the attempt-based retry/backoff loop guarantees a run is not
-silently duplicated by taskflow's own machinery: `LeaseNextRun` increments `attempt`
-atomically as part of the same transaction that claims the row, so a crash between
-claiming and executing can only be reclaimed by the janitor after the lease expires, not
-run concurrently by two workers.
+On the execution side, `LeaseNextRun` increments `attempt` atomically in the same
+transaction that claims the row, a live worker renews its lease while executing, and
+every worker write is fenced by `(leased_by, attempt)`, so taskflow's own state can't be
+corrupted by a stale worker. A run is re-executed only after its lease genuinely expires
+(worker crash, or a worker cut off from the database for longer than the lease) - and in
+the partition case the two executions can overlap in time. A partial unique index
+(migration `0002`) additionally guarantees at most one active run per job, so a
+split-brain scheduler cannot double-fire. (An earlier version of this section claimed a
+run could not run concurrently on two workers; failure-injection testing showed that was
+false for any job longer than the lease, because nothing renewed it. Fixed.)
 
 None of this makes job execution exactly-once. taskflow guarantees **at-least-once**
 execution: a worker can lease a run, start executing a handler with real side effects,

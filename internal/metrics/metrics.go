@@ -44,6 +44,11 @@ var (
 		Help: "Total number of runs reclaimed from a worker whose lease expired.",
 	})
 
+	LeaseRenewals = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "taskflow_lease_renewals_total",
+		Help: "Total number of successful lease extensions by workers executing long-running handlers.",
+	})
+
 	HTTPRequestDuration = promauto.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "taskflow_http_request_duration_seconds",
 		Help:    "HTTP request duration by route and status code.",
