@@ -1,0 +1,41 @@
+
+
+  █ THRESHOLDS 
+
+    job_create_duration
+    ✓ 'p(95)<500' p(95)=8.33ms
+
+    job_create_errors
+    ✓ 'rate<0.01' rate=0.00%
+
+
+  █ TOTAL RESULTS 
+
+    checks_total.......: 200185  2668.984653/s
+    checks_succeeded...: 100.00% 200185 out of 200185
+    checks_failed......: 0.00%   0 out of 200185
+
+    ✓ status is 2xx
+
+    CUSTOM
+    job_create_duration............: avg=5.22ms min=878µs    med=4.91ms p(90)=7.03ms p(95)=8.33ms p(99)=23.03ms max=330.81ms
+    job_create_errors..............: 0.00%  0 out of 200185
+
+    HTTP
+    http_req_duration..............: avg=5.22ms min=878µs    med=4.91ms p(90)=7.03ms p(95)=8.33ms p(99)=23.03ms max=330.81ms
+      { expected_response:true }...: avg=5.22ms min=878µs    med=4.91ms p(90)=7.03ms p(95)=8.33ms p(99)=23.03ms max=330.81ms
+    http_req_failed................: 0.00%  0 out of 200185
+    http_reqs......................: 200185 2668.984653/s
+
+    EXECUTION
+    iteration_duration.............: avg=5.27ms min=903.41µs med=4.96ms p(90)=7.09ms p(95)=8.39ms p(99)=23.12ms max=330.86ms
+    iterations.....................: 200185 2668.984653/s
+    vus............................: 1      min=1           max=20
+    vus_max........................: 20     min=20          max=20
+
+    NETWORK
+    data_received..................: 73 MB  979 kB/s
+    data_sent......................: 78 MB  1.0 MB/s
+
+
+

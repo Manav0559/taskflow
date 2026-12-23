@@ -5,3 +5,4 @@ vendor/
 *.log
 .DS_Store
 loadtest/results/*.log
+loadtest/results/*.json
