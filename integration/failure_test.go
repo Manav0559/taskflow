@@ -592,3 +592,63 @@ func TestStaleLeaseHolderCannotOverwriteRun(t *testing.T) {
 		t.Fatalf("second CompleteRun by owner returned %v, want ErrLeaseLost", err)
 	}
 }
+
+// TestSplitBrainPromotersCannotDoubleFire simulates two schedulers that both believe
+// they are leader (e.g. the old leader is mid-PromoteOnce when its lock connection
+// drops and the standby takes over). PromoteOnce's HasActiveRun check and its
+// CreateRun insert are separate statements, so only a database constraint can stop
+// both from creating a run for the same job.
+func TestSplitBrainPromotersCannotDoubleFire(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	_, st := freshDatabase(t, ctx)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	first, err := st.CreateJob(ctx, model.NewJobInput{Name: "echo", MaxAttempts: 1, TimeoutSeconds: 5})
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	if _, err := st.CreateRun(ctx, first.ID, 0, time.Now()); err != nil {
+		t.Fatalf("first CreateRun: %v", err)
+	}
+	if _, err := st.CreateRun(ctx, first.ID, 0, time.Now()); !errors.Is(err, store.ErrActiveRunExists) {
+		t.Errorf("second CreateRun for a job with an active run returned %v, want ErrActiveRunExists", err)
+	}
+
+	const jobs = 100
+	ids := make([]string, 0, jobs)
+	for i := 0; i < jobs; i++ {
+		j, err := st.CreateJob(ctx, model.NewJobInput{Name: "echo", MaxAttempts: 1, TimeoutSeconds: 5})
+		if err != nil {
+			t.Fatalf("create job: %v", err)
+		}
+		ids = append(ids, j.ID)
+	}
+
+	// Eight "leaders" promote the same set of jobs at the same instant.
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			p := &scheduler.Promoter{Store: st, Logger: log}
+			if _, err := p.PromoteOnce(ctx); err != nil {
+				t.Errorf("PromoteOnce: %v", err)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	for _, id := range ids {
+		runs, err := st.ListJobRuns(ctx, id, 10)
+		if err != nil {
+			t.Fatalf("list runs: %v", err)
+		}
+		if len(runs) != 1 {
+			t.Fatalf("job %s has %d runs after concurrent promotion, want 1", id, len(runs))
+		}
+	}
+}

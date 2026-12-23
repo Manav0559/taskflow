@@ -19,6 +19,12 @@ var ErrNotFound = errors.New("store: not found")
 // already exists for a different job.
 var ErrIdempotencyConflict = errors.New("store: idempotency key already used")
 
+// ErrActiveRunExists is returned by CreateRun when the job already has a run in
+// pending/leased/running state. A partial unique index enforces "at most one active
+// run per job" in the database, so two schedulers that both think they are leader
+// (a split brain during failover) cannot double-fire a job.
+var ErrActiveRunExists = errors.New("store: job already has an active run")
+
 // ErrLeaseLost is returned by every lease-fenced write (ExtendLease, MarkRunning,
 // CompleteRun, FailRun, MarkDead) when the caller's Lease no longer matches the run:
 // it expired and was reclaimed, possibly re-leased to another worker or to the same

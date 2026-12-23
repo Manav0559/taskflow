@@ -324,7 +324,12 @@ func (s *PostgresStore) CreateRun(ctx context.Context, jobID string, priority in
 		INSERT INTO job_runs (job_id, priority, scheduled_at)
 		VALUES ($1, $2, $3)
 		RETURNING `+runColumns, jobID, priority, scheduledAt)
-	return scanRun(row)
+	run, err := scanRun(row)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "uniq_job_runs_one_active_per_job" {
+		return nil, ErrActiveRunExists
+	}
+	return run, err
 }
 
 func (s *PostgresStore) LeaseNextRun(ctx context.Context, workerID string, leaseDuration time.Duration) (*model.JobRun, *model.Job, error) {
