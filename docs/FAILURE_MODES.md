@@ -143,6 +143,15 @@ From the code, except where marked tested.
 - **Promoter scan:** each tick scans at most 10,000 active jobs (`listActiveJobsLimit`),
   with several queries per job. That is fine at this scale, and the first thing to
   rework at a larger one.
+- **Upgrading onto a database that already has duplicates:** migration `0002`'s
+  unique index can't be built if some job already has two active runs (the bug it
+  prevents). Every service runs migrations at startup and exits on failure, so such a
+  deployment would crash-loop until the duplicates are cleaned up by hand. Fresh
+  databases and CI are unaffected.
+- **Crash between `FailRun(requeue=false)` and `MarkDead`:** these are two separate
+  statements. A crash in between leaves the run `failed` with no dead-letter row, and
+  the janitor only scans `leased`/`running` runs, so nothing picks it up. This was
+  there before this change; the fix is to make the two writes one transaction.
 - **Lost-result window:** a handler can finish and then fail to record its result (DB
   blip, crash between return and commit). The run is then re-executed. That is
   inherent to at-least-once delivery.
@@ -174,8 +183,10 @@ the stale owner's writes affect 0 rows and it gets `ErrLeaseLost`. When renewal 
 **4. What's your p99?**
 For job submission (`POST /v1/jobs`): p50 4.5–4.9 ms, p95 8–10 ms, p99 23–28 ms, at
 2.5–2.8k req/s with 20 closed-loop VUs. That's three runs on an M2 laptop with k6,
-the API and Postgres on the same machine, so it's limited by the laptop. The p99 tail
-is contention between the three processes plus a WAL flush per request. Submit-to-start
+the API and Postgres on the same machine, so it's limited by the laptop. I haven't
+profiled the p99 tail; my working guess is CPU contention between the co-located
+processes plus the WAL flush on every commit, and I'd confirm it with
+`pg_stat_statements` and a Go CPU/block profile. Submit-to-start
 latency is a different number, dominated by the 1 s poll intervals: roughly 0–2 s.
 
 **5. How does leader election work, and what's the failover time?**

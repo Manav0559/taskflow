@@ -101,22 +101,22 @@ and runs `k6 run --summary-trend-stats="avg,min,med,p(90),p(95),p(99),max" loadt
 The script ramps 0→20 VUs over 30 s, holds 20 VUs for 30 s, and ramps down over 15 s,
 with no think time. Raw k6 summaries: `loadtest/results/run{1,2,3}.txt`.
 
-**Hardware and settings:** Apple M2 MacBook (8 cores, 8 GB RAM), macOS 26.1, Go
-1.26.5, k6 v2.1.0, Docker Desktop 29.4 (4 GB VM). k6, the API and Postgres all ran
+**Hardware and settings:** MacBook Air M2 (`Mac14,2`, 8 cores, 8 GB RAM), macOS 26.1,
+Go 1.26.5, k6 v2.1.0, Postgres in OrbStack (Docker engine 29.4, ~4 GB VM). k6, the API and Postgres all ran
 on the same laptop. No Redis, no read replica, tracing off, one API process with
 pgxpool defaults. Measured at commit `c6a090a`; the API write path is unchanged
 since then.
 
 **How to read these numbers:**
 - They are limited by the laptop. The load generator, API and database share 8
-  cores, Postgres runs inside Docker Desktop's VM, and another process was using
+  cores, Postgres runs inside OrbStack's Linux VM, and another process was using
   about one core the whole time (load average ≈ 6). Run 3 was ~8 % slower than
   run 2 for no reason in the code. Treat this as "a few thousand writes per second
   on one node, single-digit-ms median", not as a capacity figure.
-- The p99 (23–28 ms) is about 3× the p95. The tail comes from contention between
-  the three processes and from Postgres WAL flushes (every request commits), not
-  from the handler itself. The ~200–330 ms max values are one-off stalls (GC or
-  scheduler hiccups) out of ~200k requests each.
+- The p99 (23–28 ms) is about 3× the p95. Not profiled; the likely causes are CPU
+  contention between the three co-located processes and the per-request commit
+  (WAL flush). The ~200–330 ms max values are isolated outliers among ~200k requests
+  per run, also not profiled.
 - Throughput is averaged over the whole 75 s, ramps included, so the steady
   20-VU rate is higher than the number shown.
 - The API logs one line per request, which here produced ~95 MB of log for the
