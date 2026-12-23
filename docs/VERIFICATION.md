@@ -10,7 +10,8 @@ be reproduced locally (`docker compose up -d postgres`, build the three binaries
 - `go test ./... -race` — unit tests for `internal/scheduler` and `internal/worker`
   (in-memory fake store), all passing.
 - `go test ./integration/... -race` (requires `DATABASE_URL` pointed at a real
-  Postgres) — two end-to-end tests against the real store, HTTP API, promoter, and
+  Postgres; run as the `integration` CI job) — the failure-injection suite in
+  `integration/failure_test.go` (see [FAILURE_MODES.md](FAILURE_MODES.md)), plus two end-to-end tests against the real store, HTTP API, promoter, and
   worker pool together: `TestJobLifecycleEndToEnd` (create → promote → lease →
   execute → succeeded) and `TestDeadLetterOnUnregisteredHandler` (create → promote →
   lease → no handler → dead-lettered). Both pass.
@@ -85,6 +86,13 @@ first (already-expired) lease and re-leased it to itself once before the process
 killed, incrementing the attempt counter a second time — visible evidence that lease
 expiry is checked independent of which worker owns it, including by the original
 worker itself.
+
+*Update:* the real cause of that extra attempt was that nothing renewed a running
+handler's lease, so a 10 s job under a 5 s lease was reclaimed while still executing.
+That is now fixed (lease renewal every `LEASE_DURATION/3`, plus fenced writes), and this
+manual chaos run has been replaced by automated failure-injection tests that SIGKILL
+real worker and scheduler processes in CI - see `integration/failure_test.go` and
+[FAILURE_MODES.md](FAILURE_MODES.md).
 
 ## Distributed tracing: a real trace pulled from Jaeger
 
