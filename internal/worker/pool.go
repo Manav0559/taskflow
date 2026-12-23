@@ -5,8 +5,10 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -22,6 +24,11 @@ import (
 var tracer = otel.Tracer("taskflow/worker")
 
 const maxBackoff = 5 * time.Minute
+
+// leaseRenewDivisor sets how often a running handler's lease is extended: every
+// LeaseDuration/3, so two consecutive renewals can fail (a DB blip) before the
+// lease actually lapses.
+const leaseRenewDivisor = 3
 
 type Pool struct {
 	Store         store.Store
@@ -152,17 +159,37 @@ func (p *Pool) executeOne(ctx context.Context, run *model.JobRun, job *model.Job
 		return
 	}
 
+	runCtx, cancel := context.WithTimeout(ctx, time.Duration(job.TimeoutSeconds)*time.Second)
+	defer cancel()
+
+	// Keep the lease alive while the handler runs, so a job that takes longer than
+	// LeaseDuration isn't reclaimed and executed a second time concurrently. If the
+	// lease is lost anyway (e.g. this worker was partitioned from the DB for longer
+	// than LeaseDuration and another worker reclaimed the run), cancel the handler:
+	// the run now belongs to someone else.
+	var leaseLost atomic.Bool
+	stopRenew := p.startLeaseRenewal(runCtx, run, func() {
+		leaseLost.Store(true)
+		cancel()
+	})
+
 	if err := p.Store.MarkRunning(ctx, run.ID); err != nil {
 		p.Logger.Error("mark running failed", "run_id", run.ID, "error", err)
 	}
 	metrics.RunsLeased.WithLabelValues(p.WorkerID).Inc()
 
-	runCtx, cancel := context.WithTimeout(ctx, time.Duration(job.TimeoutSeconds)*time.Second)
-	defer cancel()
-
 	start := time.Now()
 	result, err := h(runCtx, job, run)
 	metrics.RunDuration.Observe(time.Since(start).Seconds())
+	stopRenew()
+
+	if leaseLost.Load() {
+		metrics.RunsCompleted.WithLabelValues("lease_lost").Inc()
+		span.SetStatus(codes.Error, "lease lost")
+		p.Logger.Warn("lease lost while executing; abandoning run to its new owner",
+			"run_id", run.ID, "job_id", job.ID, "job_name", job.Name, "attempt", run.Attempt)
+		return
+	}
 
 	// Defensive: a handler that ignores ctx and returns nil error on a timed-out
 	// run should still be treated as a failure, not a success.
@@ -211,4 +238,48 @@ func (p *Pool) executeOne(ctx context.Context, run *model.JobRun, job *model.Job
 	p.Logger.Error("job run dead: max attempts exceeded",
 		"run_id", run.ID, "job_id", job.ID, "job_name", job.Name,
 		"attempt", run.Attempt, "max_attempts", job.MaxAttempts, "error", err)
+}
+
+// startLeaseRenewal extends run's lease every LeaseDuration/leaseRenewDivisor until
+// the returned stop func is called. If the store reports the lease is no longer
+// ours (ErrNotFound: reclaimed and possibly re-leased by another worker), onLost is
+// called once and renewal stops. Transient errors are logged and retried on the
+// next tick; if they persist past LeaseDuration the lease expires and the next
+// successful round trip reports it lost.
+func (p *Pool) startLeaseRenewal(ctx context.Context, run *model.JobRun, onLost func()) (stop func()) {
+	interval := p.LeaseDuration / leaseRenewDivisor
+	if interval <= 0 {
+		return func() {}
+	}
+	done := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				err := p.Store.ExtendLease(ctx, run.ID, p.WorkerID, p.LeaseDuration)
+				switch {
+				case err == nil:
+					metrics.LeaseRenewals.Inc()
+				case errors.Is(err, store.ErrNotFound):
+					onLost()
+					return
+				case ctx.Err() == nil:
+					p.Logger.Warn("extend lease failed; will retry", "run_id", run.ID, "error", err)
+				}
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() { close(done) })
+		<-finished
+	}
 }

@@ -448,3 +448,60 @@ func TestCrashLoopingRunIsDeadLettered(t *testing.T) {
 		t.Fatalf("dead letters = %v, want exactly [\"lease expired after max attempts\"]", dl)
 	}
 }
+
+// TestLongRunningJobKeepsItsLease runs a job that takes several lease durations to
+// finish while a second worker's janitor is watching. The executing worker must
+// keep renewing its lease, so the run is never reclaimed and executes exactly once.
+func TestLongRunningJobKeepsItsLease(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	_, st := freshDatabase(t, ctx)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	const lease = 1 * time.Second
+	const work = 3500 * time.Millisecond // 3.5 lease durations
+
+	var invocations atomic.Int32
+	slow := func(ctx context.Context, job *model.Job, run *model.JobRun) (map[string]any, error) {
+		invocations.Add(1)
+		select {
+		case <-time.After(work):
+			return map[string]any{"ok": true}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	job, err := st.CreateJob(ctx, model.NewJobInput{Name: "slow", MaxAttempts: 3, TimeoutSeconds: 30})
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	promoter := &scheduler.Promoter{Store: st, Logger: log}
+	if n, err := promoter.PromoteOnce(ctx); err != nil || n != 1 {
+		t.Fatalf("PromoteOnce = %d, %v; want 1, nil", n, err)
+	}
+
+	poolCtx, stopPools := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	for _, id := range []string{"long-1", "long-2"} {
+		p := worker.NewPool(st, id, 1, lease, fiPoll, log)
+		p.RegisterHandler("slow", slow)
+		wg.Add(1)
+		go func() { defer wg.Done(); _ = p.Run(poolCtx) }()
+	}
+	defer func() { stopPools(); wg.Wait() }()
+
+	var final *model.JobRun
+	eventually(t, 20*time.Second, "slow run to finish", func() bool {
+		final = latestRun(t, ctx, st, job.ID)
+		return final != nil && isTerminal(final.Status)
+	})
+	time.Sleep(500 * time.Millisecond) // let a duplicate execution, if any, register
+
+	if got := invocations.Load(); got != 1 {
+		t.Fatalf("handler ran %d times, want 1 (lease must be renewed while the handler runs)", got)
+	}
+	if final.Status != model.RunStatusSucceeded || final.Attempt != 1 {
+		t.Fatalf("final: status=%s attempt=%d, want succeeded/1", final.Status, final.Attempt)
+	}
+}

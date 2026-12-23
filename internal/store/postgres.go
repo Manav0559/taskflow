@@ -375,7 +375,8 @@ func (s *PostgresStore) LeaseNextRun(ctx context.Context, workerID string, lease
 
 func (s *PostgresStore) ExtendLease(ctx context.Context, runID string, workerID string, extend time.Duration) error {
 	tag, err := s.pool.Exec(ctx, `
-		UPDATE job_runs SET lease_expires_at = now() + $1 WHERE id = $2 AND leased_by = $3
+		UPDATE job_runs SET lease_expires_at = now() + $1
+		WHERE id = $2 AND leased_by = $3 AND status IN ('leased', 'running')
 	`, extend, runID, workerID)
 	if err != nil {
 		return err

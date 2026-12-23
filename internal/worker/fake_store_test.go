@@ -20,6 +20,9 @@ type fakeStore struct {
 	completeRunCalls []completeRunCall
 	failRunCalls     []failRunCall
 	markDeadCalls    []markDeadCall
+	extendLeaseCalls int
+	// extendLeaseErr, if set, is returned by every ExtendLease call.
+	extendLeaseErr error
 }
 
 type completeRunCall struct {
@@ -81,7 +84,10 @@ func (f *fakeStore) LeaseNextRun(ctx context.Context, workerID string, leaseDura
 }
 
 func (f *fakeStore) ExtendLease(ctx context.Context, runID string, workerID string, extend time.Duration) error {
-	return nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.extendLeaseCalls++
+	return f.extendLeaseErr
 }
 
 func (f *fakeStore) MarkRunning(ctx context.Context, runID string) error {

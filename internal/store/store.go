@@ -45,8 +45,9 @@ type Store interface {
 	// (implemented via SELECT ... FOR UPDATE SKIP LOCKED) and marks it leased by workerID
 	// until leaseDuration elapses. Returns (nil, nil, nil) if no run is available.
 	LeaseNextRun(ctx context.Context, workerID string, leaseDuration time.Duration) (*model.JobRun, *model.Job, error)
-	// ExtendLease pushes lease_expires_at forward; called periodically by the worker
-	// while a run is executing so a slow-but-alive worker isn't reaped.
+	// ExtendLease pushes lease_expires_at forward; called every LeaseDuration/3 by the
+	// worker while a run is executing so a slow-but-alive worker isn't reaped. Returns
+	// ErrNotFound if workerID no longer holds the lease (it was reclaimed).
 	ExtendLease(ctx context.Context, runID string, workerID string, extend time.Duration) error
 	MarkRunning(ctx context.Context, runID string) error
 	CompleteRun(ctx context.Context, runID string, result map[string]any) error
