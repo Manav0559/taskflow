@@ -19,6 +19,27 @@ var ErrNotFound = errors.New("store: not found")
 // already exists for a different job.
 var ErrIdempotencyConflict = errors.New("store: idempotency key already used")
 
+// ErrLeaseLost is returned by every lease-fenced write (ExtendLease, MarkRunning,
+// CompleteRun, FailRun, MarkDead) when the caller's Lease no longer matches the run:
+// it expired and was reclaimed, possibly re-leased to another worker or to the same
+// worker under a newer attempt, or the run already finished. The caller must treat
+// the run as no longer its own and must not retry the write.
+var ErrLeaseLost = errors.New("store: lease no longer held")
+
+// Lease identifies one specific grant of a run to a worker. (WorkerID, Attempt) is
+// the fencing token: LeaseNextRun increments attempt on every grant, so a stale
+// holder's writes are rejected even if the run was re-leased to the same worker ID.
+type Lease struct {
+	RunID    string
+	WorkerID string
+	Attempt  int16
+}
+
+// LeaseOf returns the Lease a worker holds for a run it just got from LeaseNextRun.
+func LeaseOf(run *model.JobRun, workerID string) Lease {
+	return Lease{RunID: run.ID, WorkerID: workerID, Attempt: run.Attempt}
+}
+
 type Store interface {
 	// --- Jobs ---
 	CreateJob(ctx context.Context, in model.NewJobInput) (*model.Job, error)
@@ -47,15 +68,20 @@ type Store interface {
 	LeaseNextRun(ctx context.Context, workerID string, leaseDuration time.Duration) (*model.JobRun, *model.Job, error)
 	// ExtendLease pushes lease_expires_at forward; called every LeaseDuration/3 by the
 	// worker while a run is executing so a slow-but-alive worker isn't reaped. Returns
-	// ErrNotFound if workerID no longer holds the lease (it was reclaimed).
-	ExtendLease(ctx context.Context, runID string, workerID string, extend time.Duration) error
-	MarkRunning(ctx context.Context, runID string) error
-	CompleteRun(ctx context.Context, runID string, result map[string]any) error
+	// ErrLeaseLost if the lease is no longer held.
+	//
+	// ExtendLease, MarkRunning, CompleteRun, FailRun and MarkDead are all fenced by
+	// lease: they only apply while that exact lease is current, and return
+	// ErrLeaseLost otherwise, so a worker that lost its lease (crashed-and-recovered,
+	// paused, partitioned) can never overwrite the run's new owner.
+	ExtendLease(ctx context.Context, lease Lease, extend time.Duration) error
+	MarkRunning(ctx context.Context, lease Lease) error
+	CompleteRun(ctx context.Context, lease Lease, result map[string]any) error
 	// FailRun records an error. If requeue is true the run goes back to pending with
 	// attempt+1 and scheduled_at = now+backoff; otherwise (attempts exhausted) the
 	// caller should follow up with MarkDead.
-	FailRun(ctx context.Context, runID string, errMsg string, requeue bool, backoff time.Duration) error
-	MarkDead(ctx context.Context, runID string, reason string) error
+	FailRun(ctx context.Context, lease Lease, errMsg string, requeue bool, backoff time.Duration) error
+	MarkDead(ctx context.Context, lease Lease, reason string) error
 	// ReclaimExpiredLeases handles every leased/running run whose lease has expired
 	// (crash recovery for workers that died or hung mid-execution): if attempts remain
 	// it goes back to pending; if the expired lease was its last allowed attempt it is

@@ -505,3 +505,90 @@ func TestLongRunningJobKeepsItsLease(t *testing.T) {
 		t.Fatalf("final: status=%s attempt=%d, want succeeded/1", final.Status, final.Attempt)
 	}
 }
+
+// TestStaleLeaseHolderCannotOverwriteRun is the duplicate-delivery / zombie-worker
+// case at the store level: w1's lease expires (it was paused, partitioned, or its
+// result arrived between renewal ticks), the run is reclaimed and re-leased to w2,
+// and then w1 comes back and tries to write. Every lease-fenced write from w1 must
+// be rejected with ErrLeaseLost, before and after w2 finishes. Without fencing,
+// w1's late FailRun(requeue=true) would flip w2's succeeded run back to pending and
+// run the job a third time.
+func TestStaleLeaseHolderCannotOverwriteRun(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, st := freshDatabase(t, ctx)
+
+	job, err := st.CreateJob(ctx, model.NewJobInput{Name: "echo", MaxAttempts: 3, TimeoutSeconds: 5})
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	if _, err := st.CreateRun(ctx, job.ID, 0, time.Now().Add(-time.Second)); err != nil {
+		t.Fatalf("create run: %v", err)
+	}
+
+	runA, _, err := st.LeaseNextRun(ctx, "w1", 200*time.Millisecond)
+	if err != nil || runA == nil {
+		t.Fatalf("w1 lease: run=%v err=%v", runA, err)
+	}
+	stale := store.LeaseOf(runA, "w1")
+	if err := st.MarkRunning(ctx, stale); err != nil {
+		t.Fatalf("w1 mark running: %v", err)
+	}
+
+	time.Sleep(300 * time.Millisecond) // w1's lease expires
+	if requeued, dead, err := st.ReclaimExpiredLeases(ctx); err != nil || requeued != 1 || dead != 0 {
+		t.Fatalf("reclaim = %d requeued, %d dead, %v; want 1, 0, nil", requeued, dead, err)
+	}
+	runB, _, err := st.LeaseNextRun(ctx, "w2", 30*time.Second)
+	if err != nil || runB == nil || runB.ID != runA.ID || runB.Attempt != 2 {
+		t.Fatalf("w2 lease: run=%+v err=%v; want same run at attempt 2", runB, err)
+	}
+	current := store.LeaseOf(runB, "w2")
+
+	staleWrites := func(when string) {
+		t.Helper()
+		for name, write := range map[string]func() error{
+			"ExtendLease": func() error { return st.ExtendLease(ctx, stale, time.Minute) },
+			"MarkRunning": func() error { return st.MarkRunning(ctx, stale) },
+			"CompleteRun": func() error { return st.CompleteRun(ctx, stale, map[string]any{"from": "w1"}) },
+			"FailRun/requeue": func() error {
+				return st.FailRun(ctx, stale, "late failure from w1", true, 0)
+			},
+			"FailRun/final": func() error { return st.FailRun(ctx, stale, "late failure from w1", false, 0) },
+			"MarkDead":      func() error { return st.MarkDead(ctx, stale, "late dead from w1") },
+			// Same worker ID, older attempt: the attempt number alone must fence it.
+			"CompleteRun/old-attempt-same-worker": func() error {
+				return st.CompleteRun(ctx, store.Lease{RunID: runB.ID, WorkerID: "w2", Attempt: 1}, nil)
+			},
+		} {
+			if err := write(); !errors.Is(err, store.ErrLeaseLost) {
+				t.Errorf("%s: stale %s returned %v, want ErrLeaseLost", when, name, err)
+			}
+		}
+	}
+
+	staleWrites("while w2 holds the lease")
+	if r := latestRun(t, ctx, st, job.ID); r.Status != model.RunStatusLeased || *r.LeasedBy != "w2" || r.Attempt != 2 {
+		t.Fatalf("after stale writes: status=%s leased_by=%v attempt=%d, want leased/w2/2", r.Status, r.LeasedBy, r.Attempt)
+	}
+
+	if err := st.MarkRunning(ctx, current); err != nil {
+		t.Fatalf("w2 mark running: %v", err)
+	}
+	if err := st.CompleteRun(ctx, current, map[string]any{"from": "w2"}); err != nil {
+		t.Fatalf("w2 complete: %v", err)
+	}
+
+	staleWrites("after w2 completed")
+	final := latestRun(t, ctx, st, job.ID)
+	if final.Status != model.RunStatusSucceeded || final.Result["from"] != "w2" {
+		t.Fatalf("final: status=%s result=%v, want succeeded with w2's result", final.Status, final.Result)
+	}
+	if dl := deadLetterReasons(t, ctx, st, job.ID); len(dl) != 0 {
+		t.Fatalf("stale writes created dead letters: %v", dl)
+	}
+	// The owner's own terminal write can't be repeated either.
+	if err := st.CompleteRun(ctx, current, nil); !errors.Is(err, store.ErrLeaseLost) {
+		t.Fatalf("second CompleteRun by owner returned %v, want ErrLeaseLost", err)
+	}
+}

@@ -159,7 +159,7 @@ func TestExecuteOne_RenewsLeaseWhileHandlerRuns(t *testing.T) {
 
 func TestExecuteOne_LostLeaseCancelsHandlerAndAbandonsRun(t *testing.T) {
 	fs := newFakeStore()
-	fs.extendLeaseErr = store.ErrNotFound // the run was reclaimed by someone else
+	fs.extendLeaseErr = store.ErrLeaseLost // the run was reclaimed by someone else
 	p := NewPool(fs, "test-worker", 1, 30*time.Millisecond, 0, testLogger())
 
 	cancelled := make(chan struct{})

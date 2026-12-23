@@ -373,103 +373,102 @@ func (s *PostgresStore) LeaseNextRun(ctx context.Context, workerID string, lease
 	return run, job, nil
 }
 
-func (s *PostgresStore) ExtendLease(ctx context.Context, runID string, workerID string, extend time.Duration) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE job_runs SET lease_expires_at = now() + $1
-		WHERE id = $2 AND leased_by = $3 AND status IN ('leased', 'running')
-	`, extend, runID, workerID)
+// leaseFence is the WHERE clause shared by every lease-fenced write: the run must
+// still be granted to this worker under this attempt, and still be in flight.
+const leaseFence = `id = $1 AND leased_by = $2 AND attempt = $3 AND status IN ('leased', 'running')`
+
+func leaseResult(tag pgconn.CommandTag, err error) error {
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
-		return ErrNotFound
+		return ErrLeaseLost
 	}
 	return nil
 }
 
-func (s *PostgresStore) MarkRunning(ctx context.Context, runID string) error {
-	tag, err := s.pool.Exec(ctx, `UPDATE job_runs SET status = 'running', started_at = now() WHERE id = $1`, runID)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+func (s *PostgresStore) ExtendLease(ctx context.Context, lease Lease, extend time.Duration) error {
+	return leaseResult(s.pool.Exec(ctx,
+		`UPDATE job_runs SET lease_expires_at = now() + $4 WHERE `+leaseFence,
+		lease.RunID, lease.WorkerID, lease.Attempt, extend))
 }
 
-func (s *PostgresStore) CompleteRun(ctx context.Context, runID string, result map[string]any) error {
+func (s *PostgresStore) MarkRunning(ctx context.Context, lease Lease) error {
+	return leaseResult(s.pool.Exec(ctx,
+		`UPDATE job_runs SET status = 'running', started_at = now() WHERE `+leaseFence,
+		lease.RunID, lease.WorkerID, lease.Attempt))
+}
+
+func (s *PostgresStore) CompleteRun(ctx context.Context, lease Lease, result map[string]any) error {
 	raw, err := json.Marshal(result)
 	if err != nil {
 		return fmt.Errorf("marshal result: %w", err)
 	}
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE job_runs SET status = 'succeeded', finished_at = now(), result = $1 WHERE id = $2
-	`, raw, runID)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return leaseResult(s.pool.Exec(ctx,
+		`UPDATE job_runs SET status = 'succeeded', finished_at = now(), result = $4 WHERE `+leaseFence,
+		lease.RunID, lease.WorkerID, lease.Attempt, raw))
 }
 
-func (s *PostgresStore) FailRun(ctx context.Context, runID string, errMsg string, requeue bool, backoff time.Duration) error {
-	var tag pgconn.CommandTag
-	var err error
+func (s *PostgresStore) FailRun(ctx context.Context, lease Lease, errMsg string, requeue bool, backoff time.Duration) error {
 	if requeue {
-		tag, err = s.pool.Exec(ctx, `
+		return leaseResult(s.pool.Exec(ctx, `
 			UPDATE job_runs
-			SET status = 'pending', scheduled_at = now() + $1, error = $2,
+			SET status = 'pending', scheduled_at = now() + $4, error = $5,
 			    leased_by = NULL, leased_at = NULL, lease_expires_at = NULL
-			WHERE id = $3
-		`, backoff, errMsg, runID)
-	} else {
-		tag, err = s.pool.Exec(ctx, `
-			UPDATE job_runs SET status = 'failed', finished_at = now(), error = $1 WHERE id = $2
-		`, errMsg, runID)
+			WHERE `+leaseFence,
+			lease.RunID, lease.WorkerID, lease.Attempt, backoff, errMsg))
 	}
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
+	// leased_by/attempt are kept, so the owner's follow-up MarkDead still matches.
+	return leaseResult(s.pool.Exec(ctx,
+		`UPDATE job_runs SET status = 'failed', finished_at = now(), error = $4 WHERE `+leaseFence,
+		lease.RunID, lease.WorkerID, lease.Attempt, errMsg))
 }
 
-func (s *PostgresStore) MarkDead(ctx context.Context, runID string, reason string) error {
+func (s *PostgresStore) MarkDead(ctx context.Context, lease Lease, reason string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	run, err := fetchRun(ctx, tx, runID)
+	// Same fence as the other lease writes, except a run its owner just moved to
+	// 'failed' (FailRun with requeue=false) is still the owner's to dead-letter.
+	var resultRaw []byte
+	var errText *string
+	err = tx.QueryRow(ctx, `
+		SELECT result, error FROM job_runs
+		WHERE id = $1 AND leased_by = $2 AND attempt = $3 AND status IN ('leased', 'running', 'failed')
+		FOR UPDATE`, lease.RunID, lease.WorkerID, lease.Attempt).Scan(&resultRaw, &errText)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
+			return ErrLeaseLost
 		}
 		return err
 	}
 
-	payloadRaw, err := json.Marshal(map[string]any{"result": run.Result, "error": run.Error})
+	payloadRaw, err := json.Marshal(map[string]any{"result": json.RawMessage(nullIfEmpty(resultRaw)), "error": errText})
 	if err != nil {
 		return fmt.Errorf("marshal dead letter payload: %w", err)
 	}
 
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO dead_letters (job_run_id, reason, payload) VALUES ($1, $2, $3)
-	`, runID, reason, payloadRaw); err != nil {
+	`, lease.RunID, reason, payloadRaw); err != nil {
 		return err
 	}
 
-	if _, err := tx.Exec(ctx, `UPDATE job_runs SET status = 'dead' WHERE id = $1`, runID); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE job_runs SET status = 'dead' WHERE id = $1`, lease.RunID); err != nil {
 		return err
 	}
 
 	return tx.Commit(ctx)
+}
+
+func nullIfEmpty(b []byte) []byte {
+	if len(b) == 0 {
+		return []byte("null")
+	}
+	return b
 }
 
 func (s *PostgresStore) ReclaimExpiredLeases(ctx context.Context) (requeued int, deadLettered int, err error) {
