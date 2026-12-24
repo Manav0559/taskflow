@@ -133,7 +133,7 @@ Full endpoint reference: [docs/API.md](docs/API.md).
   via a bundled Jaeger, instrumenting every HTTP request and every Postgres query
   automatically (`internal/tracing/`, `internal/store/tracing.go`)
 - **Infra as code** — Docker Compose for local dev, Kubernetes manifests (applied and
-  verified against a real cluster, HPAs scaling on real metrics-server readings —
+  verified on a local `kind` cluster, HPAs scaling on real metrics-server readings —
   see [VERIFICATION.md](docs/VERIFICATION.md#kubernetes)), Terraform for AWS
   (ECS/RDS/ALB), and a GitHub Actions CI pipeline (`k8s/`, `terraform/`,
   `.github/workflows/ci.yml`)
