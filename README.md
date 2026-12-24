@@ -122,6 +122,15 @@ Full endpoint reference: [docs/API.md](docs/API.md).
   attempts-exhausted runs land in `dead_letters` (`internal/worker/pool.go`)
 - **Crash recovery** — lease expiry + a janitor loop reclaims runs orphaned by a dead
   worker (`internal/worker/janitor.go`)
+- **Known gaps on main (fixed in open PR #18)** — the worker never renews its lease
+  (`ExtendLease` has no caller), so a handler that runs longer than `LEASE_DURATION`
+  (30 s default) is reclaimed and runs a second time concurrently; `CompleteRun`/`FailRun`
+  are not fenced by lease, so a worker that lost its lease can overwrite the new owner's
+  result; promotion checks `HasActiveRun` and then calls `CreateRun` without a unique
+  index, so two promoters during a leader failover can both create a run; and a worker
+  crash never counts against `max_attempts`, so a job that crashes its worker is retried
+  forever. PR #18 adds lease renewal, lease fencing, a one-active-run-per-job index and
+  dead-lettering on the last attempt, with failure-injection tests for each.
 - **JWT auth** — shared-secret HS256 bearer tokens (`internal/api/auth.go`)
 - **Hand-rolled rate limiting** — per-IP in-memory token bucket, no external dependency
   (`internal/api/ratelimit.go`)
@@ -133,7 +142,7 @@ Full endpoint reference: [docs/API.md](docs/API.md).
   via a bundled Jaeger, instrumenting every HTTP request and every Postgres query
   automatically (`internal/tracing/`, `internal/store/tracing.go`)
 - **Infra as code** — Docker Compose for local dev, Kubernetes manifests (applied and
-  verified against a real cluster, HPAs scaling on real metrics-server readings —
+  verified on a local `kind` cluster, HPAs scaling on real metrics-server readings —
   see [VERIFICATION.md](docs/VERIFICATION.md#kubernetes)), Terraform for AWS
   (ECS/RDS/ALB), and a GitHub Actions CI pipeline (`k8s/`, `terraform/`,
   `.github/workflows/ci.yml`)

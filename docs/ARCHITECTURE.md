@@ -152,6 +152,12 @@ locking (`FOR UPDATE SKIP LOCKED` for leasing, unique constraints plus
 linearizable-ish per row — two transactions racing on the same `job_runs` row cannot
 both win.
 
+Two gaps on main weaken this (both fixed in open PR #18): the promoter's
+`HasActiveRun` check and `CreateRun` insert are separate statements with no unique index
+behind them, so two promoters during a leader failover can both create a run for the
+same job; and leases are not renewed or fenced, so a run that outlives its lease can be
+executed by two workers (see "Idempotency" below).
+
 Eventual consistency shows up elsewhere, deliberately:
 
 - **Metrics/dashboards** — Prometheus scrapes every 15s (`docker/prometheus/
@@ -179,6 +185,12 @@ silently duplicated by taskflow's own machinery: `LeaseNextRun` increments `atte
 atomically as part of the same transaction that claims the row, so a crash between
 claiming and executing can only be reclaimed by the janitor after the lease expires, not
 run concurrently by two workers.
+
+That holds only while the handler finishes inside its lease: on main the worker never
+calls `ExtendLease`, so a run that executes longer than `LEASE_DURATION` (30 s default) is
+reclaimed while still running and can execute concurrently on a second worker, and
+`CompleteRun`/`FailRun` do not check that the caller still holds the lease. Lease renewal
+and lease fencing are added in open PR #18.
 
 None of this makes job execution exactly-once. taskflow guarantees **at-least-once**
 execution: a worker can lease a run, start executing a handler with real side effects,
@@ -219,7 +231,8 @@ same cold window trigger one Postgres fetch, not N — without this, a job right
 its cache entry expires gets hit by every concurrent reader at once.
 
 Verified for real, not just read from the code: a cold `GetJob` took 59.5ms; the
-identical request immediately after was served from Redis in 0.97ms (~60x faster); a
+identical request immediately after was served from Redis in 0.97ms (one cold/warm
+request pair, an illustration rather than a benchmark); a
 subsequent pause correctly evicted the stale entry and the next read showed
 `status: paused`, never a stale `active`. See
 [VERIFICATION.md](VERIFICATION.md#caching) for the actual commands and output.
@@ -336,6 +349,7 @@ real next step for a fully linked trace — not implemented here.
   primaries would mean either a global sequence/routing layer for run IDs or accepting
   that a job's dependency graph might span shards, both real design problems this
   project doesn't solve. At this project's scale, one primary's write throughput
-  (measured at ~1,739 req/s for job creation, see VERIFICATION.md) isn't the
+  (one laptop k6 run measured ~1,739 req/s for job creation, see VERIFICATION.md;
+  the raw k6 output was not committed) isn't the
   bottleneck, so this wasn't worth the complexity - but it's a real ceiling, stated
   plainly rather than glossed over.
