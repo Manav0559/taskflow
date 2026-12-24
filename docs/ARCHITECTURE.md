@@ -152,6 +152,12 @@ locking (`FOR UPDATE SKIP LOCKED` for leasing, unique constraints plus
 linearizable-ish per row — two transactions racing on the same `job_runs` row cannot
 both win.
 
+Two gaps on main weaken this (both fixed in open PR #18): the promoter's
+`HasActiveRun` check and `CreateRun` insert are separate statements with no unique index
+behind them, so two promoters during a leader failover can both create a run for the
+same job; and leases are not renewed or fenced, so a run that outlives its lease can be
+executed by two workers (see "Idempotency" below).
+
 Eventual consistency shows up elsewhere, deliberately:
 
 - **Metrics/dashboards** — Prometheus scrapes every 15s (`docker/prometheus/
@@ -179,6 +185,12 @@ silently duplicated by taskflow's own machinery: `LeaseNextRun` increments `atte
 atomically as part of the same transaction that claims the row, so a crash between
 claiming and executing can only be reclaimed by the janitor after the lease expires, not
 run concurrently by two workers.
+
+That holds only while the handler finishes inside its lease: on main the worker never
+calls `ExtendLease`, so a run that executes longer than `LEASE_DURATION` (30 s default) is
+reclaimed while still running and can execute concurrently on a second worker, and
+`CompleteRun`/`FailRun` do not check that the caller still holds the lease. Lease renewal
+and lease fencing are added in open PR #18.
 
 None of this makes job execution exactly-once. taskflow guarantees **at-least-once**
 execution: a worker can lease a run, start executing a handler with real side effects,
