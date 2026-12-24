@@ -231,7 +231,8 @@ same cold window trigger one Postgres fetch, not N — without this, a job right
 its cache entry expires gets hit by every concurrent reader at once.
 
 Verified for real, not just read from the code: a cold `GetJob` took 59.5ms; the
-identical request immediately after was served from Redis in 0.97ms (~60x faster); a
+identical request immediately after was served from Redis in 0.97ms (one cold/warm
+request pair, an illustration rather than a benchmark); a
 subsequent pause correctly evicted the stale entry and the next read showed
 `status: paused`, never a stale `active`. See
 [VERIFICATION.md](VERIFICATION.md#caching) for the actual commands and output.
@@ -348,6 +349,7 @@ real next step for a fully linked trace — not implemented here.
   primaries would mean either a global sequence/routing layer for run IDs or accepting
   that a job's dependency graph might span shards, both real design problems this
   project doesn't solve. At this project's scale, one primary's write throughput
-  (measured at ~1,739 req/s for job creation, see VERIFICATION.md) isn't the
+  (one laptop k6 run measured ~1,739 req/s for job creation, see VERIFICATION.md;
+  the raw k6 output was not committed) isn't the
   bottleneck, so this wasn't worth the complexity - but it's a real ceiling, stated
   plainly rather than glossed over.

@@ -32,9 +32,10 @@ that behavior under its real default) via `k6 run loadtest/api_smoke.js`, rampin
 | Max latency | 144.1ms |
 | Error rate | 0.00% |
 
-This is a single-instance, single-Postgres-connection-pool number on a laptop, not a
-production capacity claim — but it's a real measured ceiling for this code path, not
-an assumption.
+This is a single-instance, single-Postgres-connection-pool number from one k6 run on a
+laptop, not a production capacity claim. The raw k6 output for this run was not
+committed, so the table above is the only record of it; treat it as indicative, not as
+a reproducible benchmark.
 
 ## Rate limiter: enforcement under real concurrent load
 
@@ -137,7 +138,8 @@ taskflow_cache_hits_total{entity="job"} 1
 taskflow_cache_misses_total{entity="job"} 1
 ```
 
-~60x faster on the cached read (59.5ms → 0.97ms), and the hit/miss counters matched
+The cached read was faster (59.5ms → 0.97ms on this single cold/warm request pair; one
+pair is an illustration, not a benchmark), and the hit/miss counters matched
 exactly what happened (one miss, then one hit) — not just present in code, observed.
 
 Then, to confirm invalidation actually prevents staleness (not just "the code calls
